@@ -86,6 +86,33 @@ const subscriptionSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+
+    activatedByWebhook: {
+      type: Boolean,
+      default: false,
+    },
+
+    lastPaymentFailure: {
+      paymentId: { type: String, default: null },
+      code: { type: String, default: null },
+      description: { type: String, default: null },
+      at: { type: Date, default: null },
+    },
+
+    paymentConflicts: {
+      type: [
+        {
+          paymentId: { type: String, default: null },
+          amount: { type: Number, default: null },
+          currency: { type: String, default: null },
+          eventId: { type: String, default: null },
+          reason: { type: String, required: true },
+          detectedAt: { type: Date, default: Date.now },
+          _id: false,
+        },
+      ],
+      default: [],
+    },
   },
   {
     timestamps: true,

@@ -16,6 +16,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 const jwt = require("jsonwebtoken");
+const mongoose = require("mongoose");
 const User = require("../models/User");
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -379,12 +380,45 @@ const requireVerifiedUser = (req, res, next) => {
   next();
 };
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// MIDDLEWARE: requireRegisteredUser
+//
+// Rejects guest sessions (or identities lacking a valid DB ObjectId) on routes
+// requiring a registered MongoDB account. Must be used AFTER `protect`.
+// ═══════════════════════════════════════════════════════════════════════════════
+const requireRegisteredUser = (req, res, next) => {
+  if (!req.user) {
+    return res.status(401).json({
+      success: false,
+      error: "Not authorized — authentication required.",
+      code: "AUTH_REQUIRED",
+    });
+  }
+
+  if (
+    req.isGuest ||
+    req.user.isGuest === true ||
+    req.user.role === "guest" ||
+    !req.user._id ||
+    !mongoose.Types.ObjectId.isValid(req.user._id)
+  ) {
+    return res.status(403).json({
+      success: false,
+      error: "Please sign in with a registered account to access this feature.",
+      code: "AUTH_GUEST_RESTRICTED",
+    });
+  }
+
+  next();
+};
+
 module.exports = {
   protect,
   optionalAuth,
   restrictTo,
   requireAdmin,
   requireVerifiedUser,
+  requireRegisteredUser,
   setRefreshCookie,
   clearAuthCookies,
   getCookieOptions,

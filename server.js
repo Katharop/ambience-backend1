@@ -46,8 +46,9 @@ const multer     = require("multer");
 
 // ── Auth system imports ─────────────────────────────────────────────────────
 const authController = require("./controllers/auth");
-const { protect, optionalAuth, requireAdmin } = require("./middleware/auth");
+const { protect, optionalAuth, requireAdmin, requireRegisteredUser } = require("./middleware/auth");
 const { restrictTo }            = require("./middleware/authMiddleware");
+const { buildAllowedOrigins, createCorsOriginValidator } = require("./utils/corsConfig");
 
 // ── Payment system imports ──────────────────────────────────────────────────
 const paymentController = require("./controllers/paymentController");
@@ -77,6 +78,8 @@ const Order = require("./models/Order");
 const User = require("./models/User");
 const SupportTicket = require("./models/SupportTicket");
 const Coupon = require("./models/Coupon");
+const NotificationOutbox = require("./models/NotificationOutbox");
+const { recoverRetryableNotifications } = require("./utils/notificationOutbox");
 
 // ── Email templates ─────────────────────────────────────────────────────────
 const { generatePhotoFeedbackEmail } = require("./photo-feedback-template");
@@ -233,36 +236,15 @@ app.use((req, res, next) => {
 // ── Cookie parser (required for httpOnly refresh token cookies) ─────────────
 app.use(cookieParser());
 
-// ── CORS — Strict origin whitelist with credentials ─────────────────────────
+// ── CORS — Strict exact-origin allowlist with credentials ───────────────────
 // Origins configurable via ALLOWED_ORIGINS env var (comma-separated)
 // Also supports FRONTEND_URL as a single primary origin override.
-const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(",").map((o) => o.trim())
-  : [
-      "http://localhost:3000",
-      "https://ambience.vercel.app",
-      "https://ambience-fronten.vercel.app",
-      "https://ambienced.netlify.app",
-    ];
-
-// If FRONTEND_URL is set (e.g. in Render env vars), add it to the whitelist
-if (process.env.FRONTEND_URL && !ALLOWED_ORIGINS.includes(process.env.FRONTEND_URL)) {
-  ALLOWED_ORIGINS.push(process.env.FRONTEND_URL);
-}
+const ALLOWED_ORIGINS = buildAllowedOrigins(process.env);
 
 console.log(`[AMBIENCE] CORS allowed origins: ${ALLOWED_ORIGINS.join(", ")}`);
 
 app.use(cors({
-  origin: (origin, callback) => {
-    // Allow requests with no origin (mobile apps, curl, server-to-server)
-    if (!origin) return callback(null, true);
-    // Exact match against whitelist
-    if (ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
-    // Allow Vercel preview deployments (ambience-*.vercel.app)
-    if (/^https:\/\/ambience[a-z0-9-]*\.vercel\.app$/.test(origin)) return callback(null, true);
-    console.warn(`[CORS] Blocked request from unauthorized origin: ${origin}`);
-    callback(new Error("Not allowed by CORS"));
-  },
+  origin: createCorsOriginValidator(ALLOWED_ORIGINS),
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization", "X-Request-ID", "X-Session-Id", "x-session-id"],
@@ -424,8 +406,8 @@ app.post("/api/auth/apple",      socialAuthLimiter, authController.appleLogin);
 // Guest Session
 app.post("/api/auth/guest",       authController.createGuestSession);
 
-// Session Validation (protected)
-app.get("/api/auth/session",      protect, authController.getSession);
+// Session Validation (protected — registered users only)
+app.get("/api/auth/session",      protect, requireRegisteredUser, authController.getSession);
 
 // Token Refresh (uses httpOnly cookie)
 app.post("/api/auth/refresh",     authController.refreshToken);
@@ -434,8 +416,8 @@ app.post("/api/auth/refresh",     authController.refreshToken);
 app.post("/api/auth/forgot-password", otpLimiter, authController.forgotPassword);
 app.post("/api/auth/reset-password",  authLimiter, authController.resetPassword);
 
-// Profile Management (protected)
-app.put("/api/auth/update-profile",   protect, authController.updateProfile);
+// Profile Management (protected — registered users only)
+app.put("/api/auth/update-profile",   protect, requireRegisteredUser, authController.updateProfile);
 
 // ── Admin Login Rate Limiter (aggressive) ────────────────────────────────────
 const adminLoginLimiter = rateLimit({
@@ -451,60 +433,14 @@ const adminLoginLimiter = rateLimit({
 });
 
 // ── Admin Login Endpoint ────────────────────────────────────────────────────
-app.post('/api/auth/admin-login', adminLoginLimiter, async (req, res) => {
-  try {
-    const { email, password } = req.body;
-    if (!email || !password) {
-      return res.status(400).json({ success: false, error: 'Email and password are required.' });
-    }
-
-    // Find user with password field
-    const user = await User.findOne({ email: email.toLowerCase().trim() }).select('+password');
-    if (!user) {
-      console.warn(`[SECURITY] ⚠️ Admin login attempt with unknown email: ${email} from IP: ${req.ip}`);
-      return res.status(401).json({ success: false, error: 'Invalid credentials.' });
-    }
-
-    // Verify password
-    const isMatch = await user.matchPassword(password);
-    if (!isMatch) {
-      console.warn(`[SECURITY] ⚠️ Admin login FAILED for ${email} (wrong password) from IP: ${req.ip}`);
-      return res.status(401).json({ success: false, error: 'Invalid credentials.' });
-    }
-
-    // Verify admin role
-    if (user.role !== 'admin') {
-      console.warn(`[SECURITY] 🚫 Non-admin user ${email} (role: ${user.role}) attempted admin login from IP: ${req.ip}`);
-      return res.status(403).json({ success: false, error: 'Access denied. Admin privileges required.', code: 'NOT_ADMIN' });
-    }
-
-    // Generate JWT
-    const jwt = require('jsonwebtoken');
-    const token = jwt.sign(
-      { id: user._id, role: user.role, tokenVersion: user.tokenVersion },
-      process.env.JWT_SECRET,
-      { algorithm: 'HS256', expiresIn: '24h', issuer: 'ambience', audience: 'ambience-client' }
-    );
-
-    console.log(`[SECURITY] ✅ Admin login SUCCESS for ${email} from IP: ${req.ip}`);
-    
-    res.json({
-      success: true,
-      token,
-      user: user.toSafeObject(),
-    });
-  } catch (err) {
-    console.error('[Admin Login Error]', err.message);
-    res.status(500).json({ success: false, error: 'Server error during authentication.' });
-  }
-});
+app.post("/api/auth/admin-login", adminLoginLimiter, authController.adminLogin);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // STEP 4.2: User Address Management Routes
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // GET /api/users/addresses — Fetch all saved addresses
-app.get("/api/users/addresses", protect, async (req, res) => {
+app.get("/api/users/addresses", protect, requireRegisteredUser, async (req, res) => {
   try {
     const user = await User.findById(req.user._id).select("savedAddresses");
     if (!user) return res.status(404).json({ success: false, error: "User not found." });
@@ -516,7 +452,7 @@ app.get("/api/users/addresses", protect, async (req, res) => {
 });
 
 // POST /api/users/addresses — Add a new shipping address
-app.post("/api/users/addresses", protect, validateAddress, async (req, res) => {
+app.post("/api/users/addresses", protect, requireRegisteredUser, validateAddress, async (req, res) => {
   try {
     const { label, houseNo, street, landmark, city, state, zip, country, isDefault } = req.body;
     if (!houseNo || !street || !city || !state || !zip) {
@@ -548,7 +484,7 @@ app.post("/api/users/addresses", protect, validateAddress, async (req, res) => {
 });
 
 // PUT /api/users/addresses/:addressId — Update an existing address
-app.put("/api/users/addresses/:addressId", protect, async (req, res) => {
+app.put("/api/users/addresses/:addressId", protect, requireRegisteredUser, async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ success: false, error: "User not found." });
@@ -580,7 +516,7 @@ app.put("/api/users/addresses/:addressId", protect, async (req, res) => {
 });
 
 // DELETE /api/users/addresses/:addressId — Remove an address
-app.delete("/api/users/addresses/:addressId", protect, async (req, res) => {
+app.delete("/api/users/addresses/:addressId", protect, requireRegisteredUser, async (req, res) => {
   try {
     const user = await User.findById(req.user._id);
     if (!user) return res.status(404).json({ success: false, error: "User not found." });
@@ -611,7 +547,7 @@ app.delete("/api/users/addresses/:addressId", protect, async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 // ── Change Password (logged-in user) ────────────────────────────────────────
-app.put("/api/auth/change-password", protect, async (req, res) => {
+app.put("/api/auth/change-password", protect, requireRegisteredUser, async (req, res) => {
   try {
     const { currentPassword, newPassword, confirmPassword } = req.body;
 
@@ -655,7 +591,7 @@ app.put("/api/auth/change-password", protect, async (req, res) => {
 });
 
 // ── Update Notification Preferences ─────────────────────────────────────────
-app.put("/api/users/notifications", protect, async (req, res) => {
+app.put("/api/users/notifications", protect, requireRegisteredUser, async (req, res) => {
   try {
     const allowed = ["email", "push", "sms", "orderTracking", "promotional", "securityAlerts"];
     const updates = {};
@@ -688,7 +624,7 @@ app.put("/api/users/notifications", protect, async (req, res) => {
 });
 
 // ── Toggle Two-Factor Authentication ────────────────────────────────────────
-app.put("/api/users/2fa", protect, async (req, res) => {
+app.put("/api/users/2fa", protect, requireRegisteredUser, async (req, res) => {
   try {
     const { enabled, method } = req.body;
 
@@ -731,7 +667,7 @@ app.post("/api/ai/chat", aiChatLimiter, optionalAuth, aiAssistantController.chat
 app.post("/api/ai/tts", aiChatLimiter, aiAssistantController.getTTSConfig);
 
 // ── Create Support Ticket ───────────────────────────────────────────────────
-app.post("/api/support", protect, async (req, res) => {
+app.post("/api/support", protect, requireRegisteredUser, async (req, res) => {
   try {
     const { category, orderId, message } = req.body;
 
@@ -886,12 +822,12 @@ app.post("/api/admin/support-tickets/:id/reply", protect, requireAdmin, async (r
 // All payment routes are JWT-protected and rate-limited.
 // The paymentGuard middleware (global) already blocks raw financial data.
 // ═══════════════════════════════════════════════════════════════════════════════
-app.post("/api/payment/create-order", paymentLimiter, protect, validateCreateOrder, paymentController.createOrder);
-app.post("/api/payment/verify",       paymentLimiter, protect, validateVerifyPayment, paymentController.verifyPayment);
+app.post("/api/payment/create-order", paymentLimiter, protect, requireRegisteredUser, validateCreateOrder, paymentController.createOrder);
+app.post("/api/payment/verify",       paymentLimiter, protect, requireRegisteredUser, validateVerifyPayment, paymentController.verifyPayment);
 
-// ── Order History & Actions (protected) ────────────────────────────────────
-app.get("/api/orders/my-orders",      protect, paymentController.getMyOrders);
-app.post("/api/orders/:id/cancel",    protect, paymentController.cancelMyOrder);
+// ── Order History & Actions (protected — registered users only) ─────────────
+app.get("/api/orders/my-orders",      protect, requireRegisteredUser, paymentController.getMyOrders);
+app.post("/api/orders/:id/cancel",    protect, requireRegisteredUser, paymentController.cancelMyOrder);
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // STEP 4.5: Product Management Routes
@@ -989,6 +925,65 @@ app.get('/api/products/pending-deals', protect, restrictTo('admin'), async (req,
   } catch (err) {
     console.error('[Deals Queue]', err.message);
     res.status(500).json({ success: false, message: 'Failed to fetch deals queue' });
+  }
+});
+
+// ── User: Get their submissions (static path MUST precede /api/products/:id) ──
+app.get("/api/products/my-submissions", protect, requireRegisteredUser, async (req, res) => {
+  try {
+    const mongoId = req.user?._id?.toString();
+    const uuidId = req.user?.userId;
+    const email = req.user?.email;
+    if (!mongoId && !uuidId) return res.status(401).json({ success: false, error: "Unauthorized" });
+
+    // Query by any possible identifier the product may have been saved with
+    const orConditions = [];
+    if (mongoId) orConditions.push({ submittedBy: mongoId });
+    if (uuidId)  orConditions.push({ submittedBy: uuidId });
+    if (email)   orConditions.push({ submittedBy: email });
+
+    const submissions = await Product.find({
+      $or: orConditions,
+      source: "creator_hub"
+    }).sort({ createdAt: -1 });
+    return res.status(200).json({ success: true, submissions });
+  } catch (error) {
+    console.error("[AMBIENCE] ❌ Error fetching submissions:", error.message);
+    return res.status(500).json({ success: false, error: "Failed to fetch submissions" });
+  }
+});
+
+// ── User: Get their Deals Page submission stats (static path before /:id) ───
+app.get("/api/products/my-deals-stats", protect, requireRegisteredUser, async (req, res) => {
+  try {
+    const mongoId = req.user?._id?.toString();
+    const uuidId = req.user?.userId;
+    const email = req.user?.email;
+    if (!mongoId && !uuidId) return res.status(401).json({ success: false, error: "Unauthorized" });
+
+    const orConditions = [];
+    if (mongoId) orConditions.push({ submittedBy: mongoId });
+    if (uuidId)  orConditions.push({ submittedBy: uuidId });
+    if (email)   orConditions.push({ submittedBy: email });
+
+    // Only count products submitted to the Deals Page category
+    const dealsProducts = await Product.find({
+      $or: orConditions,
+      source: "creator_hub",
+      category: { $in: ["Deals Page", "deals page"] },
+    });
+
+    const totalDeals     = dealsProducts.length;
+    const pendingDeals   = dealsProducts.filter(p => p.status === "pending_deals_approval").length;
+    const approvedDeals  = dealsProducts.filter(p => p.status === "live" && p.isApproved === true).length;
+
+    return res.status(200).json({
+      success: true,
+      stats: { totalDeals, pendingDeals, approvedDeals },
+    });
+  } catch (error) {
+    console.error("[AMBIENCE] ❌ Error fetching deals stats:", error.message);
+    return res.status(500).json({ success: false, error: "Failed to fetch deals stats" });
   }
 });
 
@@ -1216,40 +1211,15 @@ app.put("/api/products/:id", protect, requireAdmin, async (req, res) => {
 //
 // Flow: User submits via Creator Hub → saved as pending → Admin moderates
 //   POST   /api/products/create       → User submits product (status: pending)
-//   GET    /api/products/pending       → (moved to STEP 4.5 — route order fix)
+//   GET    /api/products/pending       → (moved above /:id — route order fix)
+//   GET    /api/products/my-submissions → (moved above /:id — route order fix)
+//   GET    /api/products/my-deals-stats → (moved above /:id — route order fix)
 //   PUT    /api/products/:id/approve   → Admin approves → status: live
 //   DELETE /api/products/:id/reject    → Admin rejects → deleted from DB
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// ── User: Get their submissions ─────────────────────────────────────────────
-// Uses req.user._id (MongoDB ObjectId) as the canonical identifier.
-// Also checks userId (UUID) and email as fallbacks for legacy products.
-app.get("/api/products/my-submissions", protect, async (req, res) => {
-  try {
-    const mongoId = req.user?._id?.toString();
-    const uuidId = req.user?.userId;
-    const email = req.user?.email;
-    if (!mongoId && !uuidId) return res.status(401).json({ success: false, error: "Unauthorized" });
-
-    // Query by any possible identifier the product may have been saved with
-    const orConditions = [];
-    if (mongoId) orConditions.push({ submittedBy: mongoId });
-    if (uuidId)  orConditions.push({ submittedBy: uuidId });
-    if (email)   orConditions.push({ submittedBy: email });
-
-    const submissions = await Product.find({
-      $or: orConditions,
-      source: "creator_hub"
-    }).sort({ createdAt: -1 });
-    return res.status(200).json({ success: true, submissions });
-  } catch (error) {
-    console.error("[AMBIENCE] ❌ Error fetching submissions:", error.message);
-    return res.status(500).json({ success: false, error: "Failed to fetch submissions" });
-  }
-});
-
 // ── User: Update their submission ───────────────────────────────────────────
-app.put('/api/products/my-submissions/:id', protect, async (req, res) => {
+app.put('/api/products/my-submissions/:id', protect, requireRegisteredUser, async (req, res) => {
   try {
     const mongoId = req.user?._id?.toString();
     const uuidId = req.user?.userId;
@@ -1284,7 +1254,7 @@ app.put('/api/products/my-submissions/:id', protect, async (req, res) => {
 });
 
 // ── User: Archive/Cancel their submission ───────────────────────────────────
-app.delete("/api/products/my-submissions/:id", protect, async (req, res) => {
+app.delete("/api/products/my-submissions/:id", protect, requireRegisteredUser, async (req, res) => {
   try {
     const mongoId = req.user?._id?.toString();
     const uuidId = req.user?.userId;
@@ -1306,43 +1276,8 @@ app.delete("/api/products/my-submissions/:id", protect, async (req, res) => {
   }
 });
 
-// ── User: Get their Deals Page submission stats ─────────────────────────────
-// Returns analytics for the creator's Deals Page submissions only.
-app.get("/api/products/my-deals-stats", protect, async (req, res) => {
-  try {
-    const mongoId = req.user?._id?.toString();
-    const uuidId = req.user?.userId;
-    const email = req.user?.email;
-    if (!mongoId && !uuidId) return res.status(401).json({ success: false, error: "Unauthorized" });
-
-    const orConditions = [];
-    if (mongoId) orConditions.push({ submittedBy: mongoId });
-    if (uuidId)  orConditions.push({ submittedBy: uuidId });
-    if (email)   orConditions.push({ submittedBy: email });
-
-    // Only count products submitted to the Deals Page category
-    const dealsProducts = await Product.find({
-      $or: orConditions,
-      source: "creator_hub",
-      category: { $in: ["Deals Page", "deals page"] },
-    });
-
-    const totalDeals     = dealsProducts.length;
-    const pendingDeals   = dealsProducts.filter(p => p.status === "pending_deals_approval").length;
-    const approvedDeals  = dealsProducts.filter(p => p.status === "live" && p.isApproved === true).length;
-
-    return res.status(200).json({
-      success: true,
-      stats: { totalDeals, pendingDeals, approvedDeals },
-    });
-  } catch (error) {
-    console.error("[AMBIENCE] ❌ Error fetching deals stats:", error.message);
-    return res.status(500).json({ success: false, error: "Failed to fetch deals stats" });
-  }
-});
-
 // ── User Submission: Create pending product ─────────────────────────────────
-app.post("/api/products/create", protect, async (req, res) => {
+app.post("/api/products/create", protect, requireRegisteredUser, async (req, res) => {
   try {
     const {
       name, price, brand, category, subcategory, description, imageUrl,
@@ -1638,7 +1573,7 @@ app.post('/api/subscription/pro/activate', protect, restrictTo('admin'), async (
   }
 });
 
-app.get('/api/subscription/pro/status', protect, async (req, res) => {
+app.get('/api/subscription/pro/status', protect, requireRegisteredUser, async (req, res) => {
   try {
     const User = require('./models/User');
     const user = await User.findById(req.user._id);
@@ -1673,10 +1608,10 @@ app.get('/api/subscription/pro/status', protect, async (req, res) => {
 // Standard sellers (non-Deals) pay 5% commission per sale instead.
 // Deal Page subscribers pay 0% commission (subscription fee covers it).
 // ═══════════════════════════════════════════════════════════════════════════════
-app.post("/api/deals/subscribe",           subscriptionLimiter, protect, subscriptionController.createSubscriptionOrder);
-app.post("/api/deals/verify-subscription",  subscriptionLimiter, protect, subscriptionController.verifySubscriptionPayment);
-app.get("/api/deals/verify-subscription",   protect, subscriptionController.getSubscriptionStatus);
-app.post("/api/deals/cancel-subscription",  protect, subscriptionController.cancelSubscription);
+app.post("/api/deals/subscribe",           subscriptionLimiter, protect, requireRegisteredUser, subscriptionController.createSubscriptionOrder);
+app.post("/api/deals/verify-subscription",  subscriptionLimiter, protect, requireRegisteredUser, subscriptionController.verifySubscriptionPayment);
+app.get("/api/deals/verify-subscription",   protect, requireRegisteredUser, subscriptionController.getSubscriptionStatus);
+app.post("/api/deals/cancel-subscription",  protect, requireRegisteredUser, subscriptionController.cancelSubscription);
 
 // ─── Deals Seller Access (SUBSCRIPTION-GATED) ──────────────────────────────
 // Sellers must have an active Pro subscription to access seller tools for Deals.
@@ -2065,6 +2000,7 @@ app.put('/api/admin/orders/:id/status', protect, requireAdmin, async (req, res) 
 
     order.orderStatus = status;
 
+    let savedOrder = order;
     if (status === 'Shipped') {
       order.shippedAt = order.shippedAt || new Date();
       await order.save();
@@ -2076,22 +2012,64 @@ app.put('/api/admin/orders/:id/status', protect, requireAdmin, async (req, res) 
       // Send delivery confirmation email
       await paymentController.sendOrderDeliveredEmail(order);
     } else if (status === 'Cancelled') {
-      order.cancelledAt = new Date();
-      order.cancellationReason = reason || req.body.reason || `Cancelled by admin (${req.user?.email || 'admin'})`;
-      if (order.paymentStatus === 'Success') {
-        await paymentController.processRazorpayRefund(order, order.cancellationReason);
+      const cancellationReason = reason || req.body.reason || `Cancelled by admin (${req.user?.email || 'admin'})`;
+      const extraShippingSet = {};
+      if (carrier !== undefined && carrier !== null) extraShippingSet.carrier = order.carrier;
+      if (trackingNumber !== undefined && trackingNumber !== null) extraShippingSet.trackingNumber = order.trackingNumber;
+      if (sanitizedTrackingUrl) extraShippingSet.trackingUrl = order.trackingUrl;
+
+      const claimRes = await paymentController.acquireRefundReservation({
+        orderId: order._id,
+        actor: `admin_status:${req.user?.email || req.user?._id}`,
+        extraFilter: { orderStatus: { $nin: ['Delivered', 'Cancelled'] } },
+        extraSet: extraShippingSet,
+        cancelIfNotCancelled: true,
+        cancellationReason,
+      });
+
+      if (!claimRes.claimed) {
+        const latest = claimRes.order;
+        if (latest?.refundReservation?.state === 'unknown_outcome') {
+          return res.status(409).json({
+            success: false,
+            code: 'REFUND_OUTCOME_UNKNOWN',
+            error: 'Order refund has an unconfirmed gateway outcome; reconcile before retrying.',
+          });
+        }
+        return res.status(409).json({
+          success: false,
+          code: 'CANCEL_CONFLICT',
+          error: `Order could not be cancelled (status=${latest?.orderStatus || 'unknown'}, refundInFlight=${Boolean(latest?.refundReservation?.inFlight)}).`,
+        });
       }
-      // Atomically restore inventory (durable CAS prevents duplicate restoration)
-      await paymentController.restoreOrderInventoryAtomic(order._id);
-      await order.save();
+
+      savedOrder = claimRes.order;
+      const lockHolder = claimRes.lockHolder;
+      try {
+        if (savedOrder.paymentStatus === 'Success') {
+          await paymentController.processRazorpayRefund(savedOrder, cancellationReason, {
+            lockHolder,
+            actor: `admin_status:${req.user?.email || req.user?._id}`,
+          });
+        } else {
+          await paymentController.releaseRefundReservation(savedOrder._id, lockHolder, 'idle');
+        }
+      } catch (cancelErr) {
+        await paymentController.releaseRefundReservation(savedOrder._id, lockHolder, 'rejected_by_gateway', cancelErr.message).catch(() => {});
+        throw cancelErr;
+      }
+
+      const restoreRes = await paymentController.restoreOrderInventoryAtomic(order._id);
+      if (restoreRes?.order) savedOrder = restoreRes.order;
       // Send customer cancellation notification email
-      await paymentController.sendOrderCancellationEmail(order);
+      await paymentController.sendOrderCancellationEmail(savedOrder);
     } else {
+      order.orderStatus = status;
       await order.save();
     }
 
-    console.log(`[AMBIENCE] ✅ Order ${order.orderId} status → ${status} by ${req.user?.email}`);
-    return res.status(200).json({ success: true, order: order.toSafeObject(), message: `Order status updated to ${status}` });
+    console.log(`[AMBIENCE] ✅ Order ${savedOrder.orderId} status → ${status} by ${req.user?.email}`);
+    return res.status(200).json({ success: true, order: savedOrder.toSafeObject(), message: `Order status updated to ${status}` });
   } catch (error) {
     console.error('[AMBIENCE] ❌ Error updating order status:', error.message);
     return res.status(500).json({ success: false, error: 'Failed to update order status' });
@@ -2127,26 +2105,68 @@ app.post('/api/admin/orders/:id/refund', protect, requireAdmin, async (req, res)
     }
 
     const refundReason = reason || `Admin refund by ${req.user.email}`;
-    const refundResult = await paymentController.processRazorpayRefund(order, refundReason);
+    const wasNotCancelled = order.orderStatus !== 'Cancelled';
 
-    // Cancel order and restore inventory if not already cancelled
-    if (order.orderStatus !== 'Cancelled') {
-      order.orderStatus = 'Cancelled';
-      order.cancelledAt = new Date();
-      order.cancellationReason = refundReason;
-      await paymentController.restoreOrderInventoryAtomic(order._id);
+    const claimRes = await paymentController.acquireRefundReservation({
+      orderId: order._id,
+      actor: `admin_refund:${req.user.email}`,
+      extraFilter: { paymentStatus: 'Success' },
+      cancelIfNotCancelled: wasNotCancelled,
+      cancellationReason: wasNotCancelled ? refundReason : null,
+    });
+
+    if (!claimRes.claimed) {
+      const latest = claimRes.order;
+      if (latest?.refundStatus === 'Processed') {
+        return res.status(400).json({
+          success: false,
+          error: `Refund already processed (Refund ID: ${latest.refundId}).`,
+        });
+      }
+      if (latest?.refundReservation?.state === 'unknown_outcome') {
+        return res.status(409).json({
+          success: false,
+          code: 'REFUND_OUTCOME_UNKNOWN',
+          requiresReconciliation: true,
+          error: 'Previous refund request had an ambiguous gateway outcome; wait for Razorpay webhook or reconcile before retrying.',
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        code: 'REFUND_IN_PROGRESS',
+        error: 'Another refund or cancellation is currently in progress for this order.',
+      });
     }
 
-    await order.save();
+    let savedOrder = claimRes.order;
+    const lockHolder = claimRes.lockHolder;
+    let refundResult;
+    try {
+      refundResult = await paymentController.processRazorpayRefund(savedOrder, refundReason, {
+        lockHolder,
+        actor: `admin_refund:${req.user.email}`,
+      });
+    } catch (refundErr) {
+      await paymentController.releaseRefundReservation(savedOrder._id, lockHolder, 'unknown_outcome', refundErr.message).catch(() => {});
+      throw refundErr;
+    }
+
+    if (wasNotCancelled) {
+      const restoreRes = await paymentController.restoreOrderInventoryAtomic(order._id);
+      if (restoreRes?.order) savedOrder = restoreRes.order;
+    }
 
     // Send customer cancellation & refund notification email
-    await paymentController.sendOrderCancellationEmail(order);
+    await paymentController.sendOrderCancellationEmail(savedOrder);
 
-    console.log(`[REFUND] ✅ Admin ${req.user.email} executed refund on order ${order.orderId}: status=${order.refundStatus}`);
-    return res.status(200).json({
-      success: true,
-      message: `Refund ${order.refundStatus.toLowerCase()} successfully.`,
-      order: order.toSafeObject(),
+    console.log(`[REFUND] ✅ Admin ${req.user.email} executed refund on order ${savedOrder.orderId}: status=${savedOrder.refundStatus}`);
+    const responseStatus = refundResult?.ambiguous ? 202 : 200;
+    return res.status(responseStatus).json({
+      success: Boolean(refundResult?.success),
+      message: refundResult?.ambiguous
+        ? 'Refund outcome unknown; order marked for reconciliation without blind retry.'
+        : `Refund ${(savedOrder.refundStatus || 'processed').toLowerCase()} successfully.`,
+      order: savedOrder.toSafeObject(),
       refund: refundResult,
     });
   } catch (error) {
@@ -2155,7 +2175,7 @@ app.post('/api/admin/orders/:id/refund', protect, requireAdmin, async (req, res)
   }
 });
 
-app.get('/api/orders/:orderId/invoice', protect, async (req, res) => {
+app.get('/api/orders/:orderId/invoice', protect, requireRegisteredUser, async (req, res) => {
   try {
     const order = await Order.findById(req.params.orderId).populate('user', 'name email phone');
     if (!order) return res.status(404).json({ success: false, error: 'Order not found' });
@@ -2490,7 +2510,7 @@ app.delete('/api/admin/reviews/:productId/:reviewId', protect, requireAdmin, asy
 });
 
 // POST /api/products/:id/reviews — Customer Submit Verified Review
-app.post('/api/products/:id/reviews', protect, async (req, res) => {
+app.post('/api/products/:id/reviews', protect, requireRegisteredUser, async (req, res) => {
   try {
     const { rating, comment } = req.body;
     const numRating = Number(rating);
@@ -2783,6 +2803,36 @@ app.get('/api/admin/system-health', protect, requireAdmin, async (req, res) => {
   } catch (error) {
     console.error('[AMBIENCE] ❌ Error fetching system health:', error.message);
     return res.status(500).json({ success: false, error: 'Failed to fetch system telemetry' });
+  }
+});
+
+// ── Admin / Cron: Durable Notification Outbox Status & Bounded Retry Sweep ───
+app.get('/api/admin/notifications/outbox', protect, requireAdmin, async (req, res) => {
+  try {
+    const entries = await NotificationOutbox.find({
+      status: { $in: ['pending', 'retryable', 'sending', 'exhausted'] },
+    })
+      .sort({ updatedAt: -1 })
+      .limit(50)
+      .lean();
+    return res.status(200).json({ success: true, count: entries.length, entries });
+  } catch (error) {
+    console.error('[AMBIENCE] ❌ Error fetching notification outbox:', error.message);
+    return res.status(500).json({ success: false, error: 'Failed to inspect notification outbox' });
+  }
+});
+
+app.post('/api/admin/notifications/retry', protect, requireAdmin, async (req, res) => {
+  try {
+    const { limit, forceIgnoreBackoff } = req.body || {};
+    const summary = await recoverRetryableNotifications({
+      limit: limit || 20,
+      forceIgnoreBackoff: Boolean(forceIgnoreBackoff),
+    });
+    return res.status(200).json({ success: true, summary });
+  } catch (error) {
+    console.error('[AMBIENCE] ❌ Error retrying outbox notifications:', error.message);
+    return res.status(500).json({ success: false, error: 'Failed to retry notification outbox' });
   }
 });
 

@@ -99,6 +99,87 @@ const clearOTP = (identifier) => {
   }
 };
 
+// ── Single-Use Password Reset Authorization Store ───────────────────────────
+// Issued after reset OTP verification so the user can submit Step 3 (new password)
+// without keeping the OTP unconsumed across steps.
+const resetTokenStore = new Map();
+
+const RESET_TOKEN_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const RESET_TOKEN_MAX_ATTEMPTS = 3;
+
+/**
+ * Store a single-use cryptographic reset token bound to the verified identifier.
+ */
+const storeResetToken = (identifier, token) => {
+  const key = String(identifier).toLowerCase();
+  resetTokenStore.set(key, {
+    token,
+    expiresAt: Date.now() + RESET_TOKEN_TTL_MS,
+    attempts: 0,
+  });
+};
+
+/**
+ * Verify and consume a single-use reset token.
+ */
+const verifyResetToken = (identifier, token) => {
+  if (!identifier || typeof token !== "string" || !token.trim()) {
+    return {
+      valid: false,
+      error: "Reset authorization expired. Please request a new code.",
+    };
+  }
+
+  const key = String(identifier).toLowerCase();
+  const entry = resetTokenStore.get(key);
+
+  if (!entry) {
+    return {
+      valid: false,
+      error: "Reset session expired or already used. Please request a new code.",
+    };
+  }
+
+  if (Date.now() > entry.expiresAt) {
+    resetTokenStore.delete(key);
+    return {
+      valid: false,
+      error: "Reset session expired. Please request a new code.",
+    };
+  }
+
+  entry.attempts += 1;
+  const candidate = token.trim();
+  const storedBuffer = Buffer.from(entry.token, "utf8");
+  const inputBuffer = Buffer.from(candidate.padEnd(storedBuffer.length), "utf8");
+  const isMatch =
+    candidate.length === entry.token.length &&
+    storedBuffer.length === inputBuffer.length &&
+    crypto.timingSafeEqual(storedBuffer, inputBuffer);
+
+  if (!isMatch) {
+    if (entry.attempts >= RESET_TOKEN_MAX_ATTEMPTS) {
+      resetTokenStore.delete(key);
+    }
+    return {
+      valid: false,
+      error: "Invalid reset session. Please verify your code again.",
+    };
+  }
+
+  // Single-use: consume immediately upon verification
+  resetTokenStore.delete(key);
+  return { valid: true };
+};
+
+/**
+ * Clear any pending reset token for the identifier.
+ */
+const clearResetToken = (identifier) => {
+  if (!identifier) return;
+  resetTokenStore.delete(String(identifier).toLowerCase());
+};
+
 // ── Login Attempt Tracking ──────────────────────────────────────────────────
 // Key: email → { attempts, firstAttemptAt, lockedUntil }
 const loginAttempts = new Map();
@@ -174,6 +255,13 @@ setInterval(() => {
     }
   }
 
+  // Clean expired reset authorization tokens
+  for (const [key, entry] of resetTokenStore) {
+    if (now > entry.expiresAt) {
+      resetTokenStore.delete(key);
+    }
+  }
+
   // Clean expired lockouts
   for (const [key, entry] of loginAttempts) {
     if (entry.lockedUntil && now > entry.lockedUntil) {
@@ -186,6 +274,9 @@ module.exports = {
   storeOTP,
   verifyOTP,
   clearOTP,
+  storeResetToken,
+  verifyResetToken,
+  clearResetToken,
   recordFailedLogin,
   isAccountLocked,
   clearLoginAttempts,

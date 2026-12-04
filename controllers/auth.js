@@ -29,6 +29,9 @@ const {
   storeOTP,
   verifyOTP: verifyStoredOTP,
   clearOTP,
+  storeResetToken,
+  verifyResetToken,
+  clearResetToken,
   recordFailedLogin,
   isAccountLocked,
   clearLoginAttempts,
@@ -69,6 +72,43 @@ const validateEmail = (email) => {
   const sanitized = email.trim().toLowerCase();
   if (!emailRegex.test(sanitized)) return null;
   return sanitized;
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Utility: Unified Email/Phone Identifier Resolver
+// Accepts { identifier } (unified frontend contract) as well as legacy { email, phone }.
+// Never falls back to phone parsing when the input contains "@" (malformed email).
+// ─────────────────────────────────────────────────────────────────────────────
+const resolveAuthIdentifier = ({ email, phone, identifier } = {}) => {
+  const rawIdentifier = typeof identifier === "string" ? identifier.trim() : "";
+  const explicitEmail = typeof email === "string" ? email.trim() : "";
+  const explicitPhone = typeof phone === "string" ? phone.trim() : "";
+
+  const treatsAsEmail = Boolean(explicitEmail || (rawIdentifier && rawIdentifier.includes("@")));
+  const sanitizedEmail = treatsAsEmail
+    ? validateEmail(explicitEmail || rawIdentifier)
+    : null;
+
+  let sanitizedPhone = null;
+  let compactPhone = null;
+  if (!treatsAsEmail) {
+    const candidatePhone = explicitPhone || rawIdentifier;
+    if (candidatePhone && /^[+]?[0-9\s()-]{7,18}$/.test(candidatePhone)) {
+      const digits = candidatePhone.replace(/\D/g, "");
+      if (digits.length >= 7 && digits.length <= 15) {
+        sanitizedPhone = candidatePhone;
+        compactPhone = candidatePhone.replace(/[\s()-]/g, "");
+      }
+    }
+  }
+
+  return {
+    sanitizedEmail,
+    sanitizedPhone,
+    compactPhone,
+    identifier: sanitizedEmail || sanitizedPhone,
+    lockKey: sanitizedEmail || compactPhone || sanitizedPhone,
+  };
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -186,6 +226,9 @@ exports.register = async (req, res) => {
           html: htmlContent,
           logLabel: "Registration OTP",
         });
+        if (process.env.NODE_ENV !== "production" && !isEmailConfigured()) {
+          console.log(`\n  🔑  DEV REGISTER OTP for ${sanitizedEmail}: ${otp}\n`);
+        }
       } catch (emailErr) {
         console.error("[AMBIENCE] ❌ Registration OTP email failed:", {
           message: emailErr.message,
@@ -260,7 +303,14 @@ exports.verifyOTP = async (req, res) => {
     if (type === "register") {
       const query = [];
       if (sanitizedEmail) query.push({ email: sanitizedEmail });
-      if (phone) query.push({ phone });
+      if (resolvedPhone) {
+        const trimmedPhone = resolvedPhone.trim();
+        query.push({ phone: trimmedPhone });
+        const compactPhone = trimmedPhone.replace(/[\s()-]/g, "");
+        if (compactPhone && compactPhone !== trimmedPhone) {
+          query.push({ phone: compactPhone });
+        }
+      }
 
       const user = await User.findOneAndUpdate(
         { $or: query },
@@ -310,10 +360,13 @@ exports.verifyOTP = async (req, res) => {
     }
 
     if (type === "reset") {
+      const resetToken = crypto.randomBytes(32).toString("hex");
+      storeResetToken(identifier, resetToken);
       return res.status(200).json({
         success: true,
         message: "Code verified. You can now set your new password.",
         resetAuthorized: true,
+        resetToken,
       });
     }
 
@@ -333,13 +386,18 @@ exports.verifyOTP = async (req, res) => {
 // CONTROLLER: login
 //
 // POST /api/auth/login
-// Body: { email, password }
+// Body: { identifier, password } or { email | phone, password }
 // ═══════════════════════════════════════════════════════════════════════════════
 exports.login = async (req, res) => {
-  const { email, phone, password } = req.body;
+  const { email, phone, identifier: rawIdentifier, password } = req.body;
 
-  const sanitizedEmail = email ? validateEmail(email) : null;
-  const identifier = sanitizedEmail || phone;
+  const {
+    sanitizedEmail,
+    sanitizedPhone,
+    compactPhone,
+    identifier,
+    lockKey,
+  } = resolveAuthIdentifier({ email, phone, identifier: rawIdentifier });
 
   if (!identifier) {
     return res
@@ -355,7 +413,7 @@ exports.login = async (req, res) => {
 
   try {
     // Check lockout FIRST
-    const lockStatus = isAccountLocked(identifier);
+    const lockStatus = isAccountLocked(lockKey);
     if (lockStatus.locked) {
       return res.status(429).json({
         success: false,
@@ -368,14 +426,19 @@ exports.login = async (req, res) => {
     // Find user — explicitly select password field
     const query = [];
     if (sanitizedEmail) query.push({ email: sanitizedEmail });
-    if (phone) query.push({ phone });
-    
+    if (sanitizedPhone) {
+      query.push({ phone: sanitizedPhone });
+      if (compactPhone && compactPhone !== sanitizedPhone) {
+        query.push({ phone: compactPhone });
+      }
+    }
+
     const user = await User.findOne({ $or: query }).select(
       "+password"
     );
 
     if (!user) {
-      recordFailedLogin(identifier);
+      recordFailedLogin(lockKey);
       recordAuthFailure(req);
       return res
         .status(401)
@@ -404,7 +467,7 @@ exports.login = async (req, res) => {
     const isMatch = await user.matchPassword(password);
 
     if (!isMatch) {
-      const result = recordFailedLogin(identifier);
+      const result = recordFailedLogin(lockKey);
       recordAuthFailure(req);
       if (result.locked) {
         return res.status(429).json({
@@ -422,14 +485,14 @@ exports.login = async (req, res) => {
     }
 
     // Success — clear lockout tracking
-    clearLoginAttempts(identifier);
+    clearLoginAttempts(lockKey);
 
     // Issue access token + httpOnly refresh cookie
     const token = generateAccessToken(user._id, user.email, user.role, user.tokenVersion);
     const refreshTkn = generateRefreshToken(user._id, user.email, user.role, user.tokenVersion);
     setRefreshCookie(res, refreshTkn);
 
-    console.log(`[AMBIENCE] ✅ Login successful: ${sanitizedEmail}`);
+    console.log(`[AMBIENCE] ✅ Login successful: ${sanitizedEmail || sanitizedPhone}`);
 
     return res.status(200).json({
       success: true,
@@ -1073,9 +1136,7 @@ exports.forgotPassword = async (req, res) => {
   const { email, identifier: rawIdentifier } = req.body;
 
   // Support both legacy { email } and unified { identifier } from frontend
-  const resolvedEmail = email || (rawIdentifier && rawIdentifier.includes("@") ? rawIdentifier : null);
-
-  const sanitizedEmail = validateEmail(resolvedEmail);
+  const { sanitizedEmail } = resolveAuthIdentifier({ email, identifier: rawIdentifier });
   if (!sanitizedEmail) {
     return res
       .status(400)
@@ -1098,7 +1159,8 @@ exports.forgotPassword = async (req, res) => {
       });
     }
 
-    // Generate OTP
+    // Generate OTP and clear any previous unconsumed reset session
+    clearResetToken(sanitizedEmail);
     const otp = generateSecureOTP();
     storeOTP(sanitizedEmail, otp, "reset");
 
@@ -1156,22 +1218,36 @@ exports.forgotPassword = async (req, res) => {
 // CONTROLLER: resetPassword
 //
 // POST /api/auth/reset-password
-// Body: { email, otp, newPassword, confirmPassword }
+// Body: { identifier | email, resetToken | otp, newPassword, confirmPassword }
 // ═══════════════════════════════════════════════════════════════════════════════
 exports.resetPassword = async (req, res) => {
-  const { email, otp, newPassword, confirmPassword } = req.body;
+  const {
+    email,
+    identifier: rawIdentifier,
+    otp,
+    resetToken,
+    newPassword,
+    confirmPassword,
+  } = req.body;
 
-  const sanitizedEmail = validateEmail(email);
+  const { sanitizedEmail } = resolveAuthIdentifier({
+    email,
+    identifier: rawIdentifier,
+  });
   if (!sanitizedEmail) {
     return res
       .status(400)
       .json({ success: false, error: "Invalid email address." });
   }
 
-  if (!otp || otp.length !== 6) {
+  const normalizedResetToken =
+    typeof resetToken === "string" && resetToken.trim() ? resetToken.trim() : null;
+  const normalizedOtp = typeof otp === "string" ? otp.trim() : "";
+
+  if (!normalizedResetToken && !/^\d{4}$/.test(normalizedOtp)) {
     return res
       .status(400)
-      .json({ success: false, error: "Invalid verification code." });
+      .json({ success: false, error: "Please enter a valid 4-digit verification code." });
   }
 
   const passwordError = validatePassword(newPassword);
@@ -1186,12 +1262,16 @@ exports.resetPassword = async (req, res) => {
   }
 
   try {
-    // Verify OTP
-    const otpResult = verifyStoredOTP(sanitizedEmail, otp, "reset");
-    if (!otpResult.valid) {
+    // Verify either single-use resetToken (issued after verifyOTP)
+    // or single-use 4-digit reset OTP directly.
+    const authResult = normalizedResetToken
+      ? verifyResetToken(sanitizedEmail, normalizedResetToken)
+      : verifyStoredOTP(sanitizedEmail, normalizedOtp, "reset");
+
+    if (!authResult.valid) {
       return res
         .status(400)
-        .json({ success: false, error: otpResult.error });
+        .json({ success: false, error: authResult.error });
     }
 
     // Find user and update password
@@ -1205,8 +1285,20 @@ exports.resetPassword = async (req, res) => {
         .json({ success: false, error: "User not found." });
     }
 
-    user.password = newPassword; // Pre-save hook handles bcrypt hashing
+    if (!user.isVerified) {
+      return res
+        .status(403)
+        .json({ success: false, error: "Account is not verified." });
+    }
+
+    user.password = newPassword; // Pre-save hook handles bcrypt hashing & passwordChangedAt
+    user.tokenVersion = (user.tokenVersion || 0) + 1; // Revoke all existing sessions immediately
     await user.save();
+
+    clearOTP(sanitizedEmail);
+    clearResetToken(sanitizedEmail);
+    clearLoginAttempts(sanitizedEmail);
+    clearAuthCookies(res);
 
     // Send confirmation email (non-blocking)
     const logoUrl = getLogoUrl();
@@ -1262,6 +1354,9 @@ exports.resendOTP = async (req, res) => {
 
   try {
     clearOTP(sanitizedEmail);
+    if (type === "reset") {
+      clearResetToken(sanitizedEmail);
+    }
 
     const otp = generateSecureOTP();
     storeOTP(sanitizedEmail, otp, type);
@@ -1335,6 +1430,20 @@ exports.resendOTP = async (req, res) => {
 // Returns updated user via toSafeObject() — no password or internal fields.
 // ─────────────────────────────────────────────────────────────────────────────
 exports.updateProfile = async (req, res) => {
+  if (
+    !req.user ||
+    req.isGuest ||
+    req.user.isGuest ||
+    req.user.role === "guest" ||
+    !require("mongoose").Types.ObjectId.isValid(req.user._id)
+  ) {
+    return res.status(403).json({
+      success: false,
+      error: "Please sign in with a registered account to update profile.",
+      code: "AUTH_GUEST_RESTRICTED",
+    });
+  }
+
   try {
     const userId = req.user._id; // set by protect middleware
     const { name, phone, avatar } = req.body;
@@ -1589,5 +1698,90 @@ exports.refreshToken = async (req, res) => {
     token: newAccessToken,
     user: user.toSafeObject(),
   });
+};
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// CONTROLLER: adminLogin
+//
+// POST /api/auth/admin-login
+// Body: { email | identifier, password }
+// Enforces bcrypt verification, lockout protection, and live DB role === "admin".
+// Preserves compatibility with existing MongoDB-promoted admin accounts.
+// ═══════════════════════════════════════════════════════════════════════════════
+exports.adminLogin = async (req, res) => {
+  try {
+    const { email, identifier, password } = req.body || {};
+    const sanitizedEmail = validateEmail(email || identifier);
+
+    if (!sanitizedEmail || !password || typeof password !== "string") {
+      return res.status(400).json({
+        success: false,
+        error: "Valid admin email and password are required.",
+      });
+    }
+
+    const lockStatus = isAccountLocked(sanitizedEmail);
+    if (lockStatus.locked) {
+      return res.status(429).json({
+        success: false,
+        error: `Account temporarily locked due to too many failed attempts. Try again in ${Math.ceil(lockStatus.remainingSeconds / 60)} minutes.`,
+        accountLocked: true,
+        remainingSeconds: lockStatus.remainingSeconds,
+      });
+    }
+
+    const user = await User.findOne({ email: sanitizedEmail }).select("+password");
+    if (!user || !user.password) {
+      recordFailedLogin(sanitizedEmail);
+      recordAuthFailure(req);
+      console.warn(`[SECURITY] ⚠️ Admin login attempt with invalid account: ${sanitizedEmail} from IP: ${req.ip}`);
+      return res.status(401).json({ success: false, error: "Invalid credentials." });
+    }
+
+    const isMatch = await user.matchPassword(password);
+    if (!isMatch) {
+      const result = recordFailedLogin(sanitizedEmail);
+      recordAuthFailure(req);
+      console.warn(`[SECURITY] ⚠️ Admin login FAILED for ${sanitizedEmail} (wrong password) from IP: ${req.ip}`);
+      if (result.locked) {
+        return res.status(429).json({
+          success: false,
+          error: "Account temporarily locked due to too many failed attempts. Try again in 15 minutes.",
+          accountLocked: true,
+          remainingSeconds: 15 * 60,
+        });
+      }
+      return res.status(401).json({ success: false, error: "Invalid credentials." });
+    }
+
+    if (user.role !== "admin") {
+      console.warn(`[SECURITY] 🚫 Non-admin user ${sanitizedEmail} (role: ${user.role}) attempted admin login from IP: ${req.ip}`);
+      return res.status(403).json({
+        success: false,
+        error: "Access denied. Admin privileges required.",
+        code: "NOT_ADMIN",
+      });
+    }
+
+    clearLoginAttempts(sanitizedEmail);
+
+    const token = generateAccessToken(user._id, user.email, user.role, user.tokenVersion);
+    const refreshTkn = generateRefreshToken(user._id, user.email, user.role, user.tokenVersion);
+    setRefreshCookie(res, refreshTkn);
+
+    console.log(`[SECURITY] ✅ Admin login SUCCESS for ${sanitizedEmail} from IP: ${req.ip}`);
+
+    return res.status(200).json({
+      success: true,
+      token,
+      user: user.toSafeObject(),
+    });
+  } catch (err) {
+    console.error("[Admin Login Error]", err.message);
+    return res.status(500).json({
+      success: false,
+      error: "Server error during authentication.",
+    });
+  }
 };
 

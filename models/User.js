@@ -172,7 +172,7 @@ const userSchema = new mongoose.Schema(
     },
     proSubscription: {
       isActive:      { type: Boolean, default: false },
-      plan:          { type: String, enum: ['monthly'], default: 'monthly' },
+      plan:          { type: String, enum: ['monthly', 'annual'], default: 'monthly' },
       priceINR:      { type: Number, default: 4999 },
       subscribedAt:  { type: Date, default: null },
       expiresAt:     { type: Date, default: null },

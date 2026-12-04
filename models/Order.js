@@ -59,6 +59,62 @@ const orderItemSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
+    variantId: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+    variantSelection: {
+      styleName: { type: String, trim: true, default: null },
+      size: { type: String, trim: true, default: null },
+      color: { type: String, trim: true, default: null },
+      configuration: { type: String, trim: true, default: null },
+      selectedColor: { type: String, trim: true, default: null },
+      selectedStorage: { type: String, trim: true, default: null },
+    },
+    inventoryTarget: {
+      type: String,
+      enum: ["product", "variant", "untracked", "shortfall", null],
+      default: null,
+    },
+    inventoryState: {
+      type: String,
+      enum: ["pending", "decremented", "untracked", "shortfall", "restored"],
+      default: "pending",
+    },
+  },
+  { _id: false }
+);
+
+// ── Refund Ledger Subdocument ───────────────────────────────────────────────
+const refundEntrySchema = new mongoose.Schema(
+  {
+    refundId: { type: String, required: true, trim: true },
+    amount: { type: Number, required: true, min: 0 }, // in paise
+    status: {
+      type: String,
+      enum: ["Initiated", "Processed", "Failed"],
+      default: "Initiated",
+    },
+    reason: { type: String, trim: true, default: null },
+    error: { type: String, trim: true, default: null },
+    createdAt: { type: Date, default: Date.now },
+    processedAt: { type: Date, default: null },
+    failedAt: { type: Date, default: null },
+  },
+  { _id: false }
+);
+
+// ── Payment Conflict Subdocument ────────────────────────────────────────────
+const paymentConflictSchema = new mongoose.Schema(
+  {
+    paymentId: { type: String, trim: true, default: null },
+    amount: { type: Number, default: null },
+    currency: { type: String, trim: true, default: null },
+    event: { type: String, trim: true, default: null },
+    eventId: { type: String, trim: true, default: null },
+    reason: { type: String, trim: true, required: true },
+    detectedAt: { type: Date, default: Date.now },
   },
   { _id: false }
 );
@@ -191,6 +247,53 @@ const orderSchema = new mongoose.Schema(
     refundError: {
       type: String,
       default: null,
+    },
+
+    refunds: {
+      type: [refundEntrySchema],
+      default: [],
+    },
+
+    refundReservation: {
+      inFlight: { type: Boolean, default: false },
+      lockHolder: { type: String, default: null },
+      leaseExpiresAt: { type: Date, default: null },
+      state: {
+        type: String,
+        enum: ["idle", "reserving", "unknown_outcome", "completed", "rejected_by_gateway"],
+        default: "idle",
+      },
+      actor: { type: String, default: null },
+      startedAt: { type: Date, default: null },
+      lastError: { type: String, default: null },
+    },
+
+    requiresReconciliation: {
+      type: Boolean,
+      default: false,
+      index: true,
+    },
+
+    requiresRefundReview: {
+      type: Boolean,
+      default: false,
+    },
+
+    requiresManualRestockReview: {
+      type: Boolean,
+      default: false,
+    },
+
+    paymentConflicts: {
+      type: [paymentConflictSchema],
+      default: [],
+    },
+
+    lastPaymentFailure: {
+      paymentId: { type: String, default: null },
+      code: { type: String, default: null },
+      description: { type: String, default: null },
+      at: { type: Date, default: null },
     },
 
     // ── Inventory Tracking ────────────────────────────────────────────────
