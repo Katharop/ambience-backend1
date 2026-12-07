@@ -63,6 +63,59 @@ const clearAuthCookies = (res) => {
   });
 };
 
+const buildGuestPrincipal = (decoded) => ({
+  _id: decoded.id,
+  userId: decoded.id,
+  email: decoded.email,
+  name: "Guest Explorer",
+  role: "guest",
+  isGuest: true,
+  initial: "G",
+  displayName: "Guest Explorer",
+});
+
+/**
+ * Shared token revocation check for both protect() and optionalAuth():
+ * rejects tokens issued before passwordChangedAt or carrying a stale tokenVersion.
+ */
+const verifyUserTokenSecurity = (decoded, user) => {
+  if (!user) {
+    return {
+      ok: false,
+      status: 401,
+      error: "Not authorized — user account no longer exists.",
+      code: "AUTH_USER_NOT_FOUND",
+    };
+  }
+
+  if (user.passwordChangedAt) {
+    const changedTimestamp = Math.floor(user.passwordChangedAt.getTime() / 1000);
+    if (decoded.iat && decoded.iat < changedTimestamp) {
+      return {
+        ok: false,
+        status: 401,
+        error: "Password was recently changed. Please sign in again.",
+        code: "AUTH_PASSWORD_CHANGED",
+      };
+    }
+  }
+
+  if (
+    typeof decoded.tokenVersion === "number" &&
+    typeof user.tokenVersion === "number" &&
+    decoded.tokenVersion !== user.tokenVersion
+  ) {
+    return {
+      ok: false,
+      status: 401,
+      error: "Session has been invalidated. Please sign in again.",
+      code: "AUTH_TOKEN_REVOKED",
+    };
+  }
+
+  return { ok: true };
+};
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // MIDDLEWARE: protect
 //
@@ -143,16 +196,7 @@ const protect = async (req, res, next) => {
 
   // ── Guest token handling ──────────────────────────────────────────────
   if (decoded.isGuest || decoded.role === "guest") {
-    req.user = {
-      _id: decoded.id,
-      userId: decoded.id,
-      email: decoded.email,
-      name: "Guest Explorer",
-      role: "guest",
-      isGuest: true,
-      initial: "G",
-      displayName: "Guest Explorer",
-    };
+    req.user = buildGuestPrincipal(decoded);
     req.isGuest = true;
     return next();
   }
@@ -173,40 +217,12 @@ const protect = async (req, res, next) => {
     });
   }
 
-  if (!user) {
-    return res.status(401).json({
+  const securityCheck = verifyUserTokenSecurity(decoded, user);
+  if (!securityCheck.ok) {
+    return res.status(securityCheck.status).json({
       success: false,
-      error: "Not authorized — user account no longer exists.",
-      code: "AUTH_USER_NOT_FOUND",
-    });
-  }
-
-  // ── Security Check: Password change invalidation ──────────────────────
-  // If the user changed their password AFTER this token was issued,
-  // the token is invalid (prevents use of stolen tokens after password reset)
-  if (user.passwordChangedAt) {
-    const changedTimestamp = Math.floor(user.passwordChangedAt.getTime() / 1000);
-    if (decoded.iat && decoded.iat < changedTimestamp) {
-      return res.status(401).json({
-        success: false,
-        error: "Password was recently changed. Please sign in again.",
-        code: "AUTH_PASSWORD_CHANGED",
-      });
-    }
-  }
-
-  // ── Security Check: Token version (emergency revocation) ──────────────
-  // If the user's tokenVersion was incremented (e.g., "sign out everywhere"),
-  // all previously issued refresh tokens become invalid
-  if (
-    typeof decoded.tokenVersion === "number" &&
-    typeof user.tokenVersion === "number" &&
-    decoded.tokenVersion !== user.tokenVersion
-  ) {
-    return res.status(401).json({
-      success: false,
-      error: "Session has been invalidated. Please sign in again.",
-      code: "AUTH_TOKEN_REVOKED",
+      error: securityCheck.error,
+      code: securityCheck.code,
     });
   }
 
@@ -220,41 +236,51 @@ const protect = async (req, res, next) => {
 // MIDDLEWARE: optionalAuth
 //
 // Same as protect, but does NOT block unauthenticated requests.
-// If token is present and valid → attaches req.user.
-// If token is missing or invalid → continues without req.user.
+// Enforces passwordChangedAt & tokenVersion checks whenever a customer token
+// is supplied so revoked tokens never receive customer identity or orders.
 // ═══════════════════════════════════════════════════════════════════════════════
 const optionalAuth = async (req, res, next) => {
+  req.user = undefined;
+  req.isGuest = false;
+
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return next();
   }
 
+  const token = authHeader.substring(7).trim();
+  const jwtSecret = process.env.JWT_SECRET;
+  if (!token || !jwtSecret) {
+    return next();
+  }
+
   try {
-    const token = authHeader.substring(7);
-    const decoded = jwt.verify(token, process.env.JWT_SECRET, {
+    const decoded = jwt.verify(token, jwtSecret, {
       algorithms: ["HS256"],
       issuer: "ambience",
+      audience: "ambience-client",
     });
 
     if (decoded.isGuest || decoded.role === "guest") {
-      req.user = {
-        _id: decoded.id,
-        userId: decoded.id,
-        email: decoded.email,
-        name: "Guest Explorer",
-        role: "guest",
-        isGuest: true,
-      };
+      req.user = buildGuestPrincipal(decoded);
       req.isGuest = true;
-    } else {
-      const user = await User.findById(decoded.id).select("-password");
-      if (user) {
-        req.user = user;
-        req.isGuest = false;
-      }
+      return next();
     }
+
+    const user = await User.findById(decoded.id).select("-password");
+    const securityCheck = verifyUserTokenSecurity(decoded, user);
+    if (!securityCheck.ok) {
+      req.user = undefined;
+      req.isGuest = false;
+      return next();
+    }
+
+    req.user = user;
+    req.isGuest = false;
   } catch (_err) {
-    // Token invalid or expired — proceed without user
+    // Token invalid, expired, revoked, or DB error — never attach stale customer identity
+    req.user = undefined;
+    req.isGuest = false;
   }
 
   next();

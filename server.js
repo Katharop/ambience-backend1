@@ -46,9 +46,11 @@ const multer     = require("multer");
 
 // ── Auth system imports ─────────────────────────────────────────────────────
 const authController = require("./controllers/auth");
-const { protect, optionalAuth, requireAdmin, requireRegisteredUser } = require("./middleware/auth");
+const { protect, optionalAuth, requireAdmin, requireRegisteredUser, setRefreshCookie } = require("./middleware/auth");
+const { generateAccessToken, generateRefreshToken } = require("./utils/generateToken");
 const { restrictTo }            = require("./middleware/authMiddleware");
 const { buildAllowedOrigins, createCorsOriginValidator } = require("./utils/corsConfig");
+const { ensureRevokedRefreshTokenIndexes } = require("./sessionStore");
 
 // ── Payment system imports ──────────────────────────────────────────────────
 const paymentController = require("./controllers/paymentController");
@@ -542,6 +544,132 @@ app.delete("/api/users/addresses/:addressId", protect, requireRegisteredUser, as
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// STEP 4.2a: Per-Account Shopping Cart Persistence (Strictly User-Scoped)
+// ═══════════════════════════════════════════════════════════════════════════════
+const sanitizeCartItem = (raw) => {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const canonicalId = String(raw.productId || raw._id || raw.id || "").trim().slice(0, 100);
+  if (!canonicalId) return null;
+
+  const variantParts = [
+    raw.selectedColor || "",
+    raw.selectedStorage || "",
+    raw.selectedSize || "",
+    raw.selectedStyle || "",
+    raw.selectedVariantColor || "",
+    raw.selectedVariantSize || "",
+    raw.selectedConfiguration || "",
+  ]
+    .map((v) => String(v).trim().slice(0, 120))
+    .filter(Boolean);
+
+  const rawKey = typeof raw.cartKey === "string" && raw.cartKey.trim()
+    ? raw.cartKey.trim().slice(0, 300)
+    : variantParts.length > 0
+      ? `${canonicalId}::${variantParts.join("|")}`
+      : canonicalId;
+
+  const parsedQty = Math.min(100, Math.max(1, parseInt(raw.qty, 10) || 1));
+
+  return {
+    productId: canonicalId,
+    id: String(raw.id || canonicalId).trim().slice(0, 100),
+    _id: String(raw._id || canonicalId).trim().slice(0, 100),
+    cartKey: rawKey,
+    name: typeof raw.name === "string" ? raw.name.trim().slice(0, 240) : "",
+    brand: typeof raw.brand === "string" ? raw.brand.trim().slice(0, 120) : "",
+    category: typeof raw.category === "string" ? raw.category.trim().slice(0, 120) : "",
+    priceINR: typeof raw.priceINR === "number" && Number.isFinite(raw.priceINR)
+      ? raw.priceINR
+      : typeof raw.priceINR === "string"
+        ? raw.priceINR.slice(0, 40)
+        : 0,
+    price: typeof raw.price === "number" && Number.isFinite(raw.price)
+      ? raw.price
+      : typeof raw.price === "string"
+        ? raw.price.slice(0, 40)
+        : 0,
+    imageUrl: typeof raw.imageUrl === "string" ? raw.imageUrl.trim().slice(0, 1000) : "",
+    accent: typeof raw.accent === "string" ? raw.accent.trim().slice(0, 40) : "",
+    tag: typeof raw.tag === "string" ? raw.tag.trim().slice(0, 60) : "",
+    qty: parsedQty,
+    selectedColor: String(raw.selectedColor || "").trim().slice(0, 120),
+    selectedStorage: String(raw.selectedStorage || "").trim().slice(0, 120),
+    selectedSize: String(raw.selectedSize || "").trim().slice(0, 120),
+    selectedStyle: String(raw.selectedStyle || "").trim().slice(0, 120),
+    selectedConfiguration: String(raw.selectedConfiguration || "").trim().slice(0, 120),
+    selectedVariantColor: String(raw.selectedVariantColor || "").trim().slice(0, 120),
+    selectedVariantSize: String(raw.selectedVariantSize || "").trim().slice(0, 120),
+  };
+};
+
+// GET /api/users/cart — Fetch caller's persisted cart from verified server session
+app.get("/api/users/cart", protect, requireRegisteredUser, async (req, res) => {
+  try {
+    const user = await User.findById(req.user._id).select("cart");
+    if (!user) return res.status(404).json({ success: false, error: "User not found." });
+    return res.status(200).json({ success: true, cart: Array.isArray(user.cart) ? user.cart : [] });
+  } catch (err) {
+    console.error("[AMBIENCE] ❌ Fetch cart error:", err.message);
+    return res.status(500).json({ success: false, error: "Failed to fetch cart." });
+  }
+});
+
+// PUT /api/users/cart — Replace caller's persisted cart safely
+app.put("/api/users/cart", protect, requireRegisteredUser, async (req, res) => {
+  try {
+    const rawItems = req.body?.items;
+    if (!Array.isArray(rawItems)) {
+      return res.status(400).json({ success: false, error: "Cart items must be an array." });
+    }
+    if (rawItems.length > 100) {
+      return res.status(400).json({ success: false, error: "Cart cannot exceed 100 items." });
+    }
+
+    const deduped = new Map();
+    for (const raw of rawItems) {
+      const clean = sanitizeCartItem(raw);
+      if (!clean) continue;
+      if (deduped.has(clean.cartKey)) {
+        const existing = deduped.get(clean.cartKey);
+        existing.qty = Math.min(100, existing.qty + clean.qty);
+      } else {
+        deduped.set(clean.cartKey, clean);
+      }
+    }
+
+    const sanitizedCart = Array.from(deduped.values());
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { $set: { cart: sanitizedCart } },
+      { new: true, runValidators: true }
+    ).select("cart");
+
+    if (!user) return res.status(404).json({ success: false, error: "User not found." });
+    return res.status(200).json({ success: true, cart: user.cart || [] });
+  } catch (err) {
+    console.error("[AMBIENCE] ❌ Save cart error:", err.message);
+    return res.status(500).json({ success: false, error: "Failed to save cart." });
+  }
+});
+
+// DELETE /api/users/cart — Clear caller's persisted cart
+app.delete("/api/users/cart", protect, requireRegisteredUser, async (req, res) => {
+  try {
+    const user = await User.findByIdAndUpdate(
+      req.user._id,
+      { $set: { cart: [] } },
+      { new: true }
+    ).select("cart");
+    if (!user) return res.status(404).json({ success: false, error: "User not found." });
+    return res.status(200).json({ success: true, cart: [] });
+  } catch (err) {
+    console.error("[AMBIENCE] ❌ Clear cart error:", err.message);
+    return res.status(500).json({ success: false, error: "Failed to clear cart." });
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // STEP 4.2b: Account Settings Routes
 // Password change, notification preferences, 2FA, support tickets
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -576,11 +704,38 @@ app.put("/api/auth/change-password", protect, requireRegisteredUser, async (req,
     }
 
     // Set new password — pre-save hook handles hashing + complexity validation
+    // Bump tokenVersion so all prior sessions & refresh cookies are immediately invalidated
     user.password = newPassword;
+    user.tokenVersion = (user.tokenVersion || 0) + 1;
     await user.save();
 
+    if (req.cookies?.ambience_refresh) {
+      try {
+        const refreshSecret = process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET;
+        if (refreshSecret) {
+          const decodedPriorRefresh = require("jsonwebtoken").verify(
+            req.cookies.ambience_refresh,
+            refreshSecret,
+            { algorithms: ["HS256"], issuer: "ambience", audience: "ambience-client" }
+          );
+          if (decodedPriorRefresh?.jti) {
+            const { revokeRefreshJtiDurable } = require("./sessionStore");
+            await revokeRefreshJtiDurable(decodedPriorRefresh.jti, decodedPriorRefresh.exp, {
+              userId: user._id.toString(),
+              isGuest: false,
+              reason: "password_change",
+            });
+          }
+        }
+      } catch (_e) {}
+    }
+
+    const newAccessToken = generateAccessToken(user._id, user.email, user.role, user.tokenVersion);
+    const newRefreshToken = generateRefreshToken(user._id, user.email, user.role, user.tokenVersion);
+    setRefreshCookie(res, newRefreshToken);
+
     console.log(`[AMBIENCE] ✅ Password changed for ${user.email}`);
-    res.json({ success: true, message: "Password updated successfully" });
+    res.json({ success: true, token: newAccessToken, message: "Password updated successfully" });
   } catch (err) {
     console.error("[Change Password]", err.message);
     if (err.name === "ValidationError") {
@@ -1221,6 +1376,9 @@ app.put("/api/products/:id", protect, requireAdmin, async (req, res) => {
 // ── User: Update their submission ───────────────────────────────────────────
 app.put('/api/products/my-submissions/:id', protect, requireRegisteredUser, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ success: false, error: 'Product not found' });
+    }
     const mongoId = req.user?._id?.toString();
     const uuidId = req.user?.userId;
     const email = req.user?.email;
@@ -1256,6 +1414,9 @@ app.put('/api/products/my-submissions/:id', protect, requireRegisteredUser, asyn
 // ── User: Archive/Cancel their submission ───────────────────────────────────
 app.delete("/api/products/my-submissions/:id", protect, requireRegisteredUser, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(404).json({ success: false, error: "Not found" });
+    }
     const mongoId = req.user?._id?.toString();
     const uuidId = req.user?.userId;
     const email = req.user?.email;
@@ -2177,6 +2338,9 @@ app.post('/api/admin/orders/:id/refund', protect, requireAdmin, async (req, res)
 
 app.get('/api/orders/:orderId/invoice', protect, requireRegisteredUser, async (req, res) => {
   try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.orderId)) {
+      return res.status(404).json({ success: false, error: 'Order not found' });
+    }
     const order = await Order.findById(req.params.orderId).populate('user', 'name email phone');
     if (!order) return res.status(404).json({ success: false, error: 'Order not found' });
     const isOwner = order.user?._id?.toString() === req.user?._id?.toString();
@@ -2889,6 +3053,12 @@ app.use((err, req, res, _next) => {
 const startServer = async () => {
   // Connect to MongoDB Atlas first
   await connectDB();
+
+  // Fail closed: confirm durable refresh-token indexes exist before accepting traffic
+  const indexStatus = await ensureRevokedRefreshTokenIndexes();
+  if (indexStatus?.verified) {
+    console.log(`  🔐  Refresh Token Indexes: Verified (${indexStatus.indexCount} active: jti unique + expiresAt TTL)`);
+  }
 
   // Start listening
   app.listen(PORT, () => {

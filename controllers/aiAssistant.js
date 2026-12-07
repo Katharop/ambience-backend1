@@ -768,7 +768,11 @@ exports.chat = async (req, res) => {
       companionPersona = 'jolly'
     } = req.body;
 
-    const sessionId = req.body.sessionId || req.headers['x-session-id'] || req.user?._id?.toString() || req.ip;
+    const rawSessionId = req.body.sessionId || req.headers['x-session-id'] || req.user?._id?.toString() || req.ip;
+    const actorScope = (req.user && req.user._id && !req.user.isGuest)
+      ? `user:${req.user._id.toString()}`
+      : 'guest';
+    const sessionId = `${actorScope}:${rawSessionId}`;
 
     // ── Session memory lookup ────────────────────────────────────────────────
     let sessionContext = sessionStore.get(sessionId) || {

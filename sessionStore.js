@@ -244,6 +244,239 @@ const clearLoginAttempts = (identifier) => {
   loginAttempts.delete(identifier.toLowerCase());
 };
 
+// ── Revoked Refresh Token JTIs (In-Memory Fast Path + Durable MongoDB Ledger) ─
+let mongooseRef = null;
+let RevokedRefreshToken = null;
+try {
+  mongooseRef = require("mongoose");
+  RevokedRefreshToken = require("./models/RevokedRefreshToken");
+} catch (_e) {}
+
+const revokedRefreshJtis = new Map();
+const DEFAULT_REFRESH_REVOKE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+const resolveRefreshExpiryMs = (expUnixSec = null) =>
+  typeof expUnixSec === "number" && expUnixSec > 0
+    ? expUnixSec * 1000
+    : Date.now() + DEFAULT_REFRESH_REVOKE_TTL_MS;
+
+const isDurableJtiStoreActive = () =>
+  Boolean(
+    mongooseRef &&
+      mongooseRef.connection &&
+      mongooseRef.connection.readyState === 1 &&
+      RevokedRefreshToken &&
+      typeof RevokedRefreshToken.create === "function" &&
+      typeof RevokedRefreshToken.findOne === "function" &&
+      typeof RevokedRefreshToken.updateOne === "function"
+  );
+
+const isConfiguredDbUnavailable = () =>
+  Boolean(
+    mongooseRef &&
+      mongooseRef.connection &&
+      typeof mongooseRef.connection.readyState === "number" &&
+      mongooseRef.connection.readyState !== 1 &&
+      process.env.MONGO_URI &&
+      process.env.NODE_ENV !== "test"
+  );
+
+const resolveRevokedEntry = (entry) =>
+  typeof entry === "number"
+    ? { expiresAt: entry, reason: "revoked" }
+    : entry && typeof entry === "object"
+      ? { expiresAt: entry.expiresAt || 0, reason: entry.reason || "revoked" }
+      : null;
+
+const getRevokedRefreshJtiReason = (jti) => {
+  if (!jti || typeof jti !== "string") return null;
+  const entry = resolveRevokedEntry(revokedRefreshJtis.get(jti));
+  if (!entry || Date.now() > entry.expiresAt) return null;
+  return entry.reason;
+};
+
+/**
+ * Mark a refresh token JTI as revoked in process memory (fast synchronous cache).
+ */
+const revokeRefreshJti = (jti, expUnixSec = null, reason = "revoked") => {
+  if (!jti || typeof jti !== "string") return;
+  const expiresAt = resolveRefreshExpiryMs(expUnixSec);
+  const prev = resolveRevokedEntry(revokedRefreshJtis.get(jti));
+  const nextReason =
+    reason === "logout" || reason === "password_change"
+      ? reason
+      : prev?.reason || reason || "revoked";
+  if (revokedRefreshJtis.size >= 50000) {
+    const oldestKey = revokedRefreshJtis.keys().next().value;
+    revokedRefreshJtis.delete(oldestKey);
+  }
+  revokedRefreshJtis.set(jti, { expiresAt, reason: nextReason });
+};
+
+/**
+ * Check process-local revoked refresh token JTI cache.
+ */
+const isRefreshJtiRevoked = (jti) => {
+  if (!jti || typeof jti !== "string") return false;
+  const entry = resolveRevokedEntry(revokedRefreshJtis.get(jti));
+  if (!entry) return false;
+  if (Date.now() > entry.expiresAt) {
+    revokedRefreshJtis.delete(jti);
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Durably persist refresh token JTI revocation in MongoDB (safe across restarts & instances).
+ */
+const revokeRefreshJtiDurable = async (jti, expUnixSec = null, meta = {}) => {
+  if (!jti || typeof jti !== "string") return { durable: false };
+  const reason = meta.reason || "logout";
+  revokeRefreshJti(jti, expUnixSec, reason);
+
+  if (!isDurableJtiStoreActive()) {
+    return { durable: false };
+  }
+
+  try {
+    await RevokedRefreshToken.updateOne(
+      { jti },
+      {
+        $setOnInsert: {
+          jti,
+          userId: meta.userId ? String(meta.userId) : null,
+          isGuest: Boolean(meta.isGuest),
+          reason,
+          expiresAt: new Date(resolveRefreshExpiryMs(expUnixSec)),
+        },
+      },
+      { upsert: true }
+    );
+    return { durable: true };
+  } catch (err) {
+    if (err && (err.code === 11000 || /E11000/i.test(err.message || ""))) {
+      return { durable: true };
+    }
+    return { durable: false, dbError: err };
+  }
+};
+
+/**
+ * Check both in-memory cache and durable MongoDB ledger for a revoked refresh JTI.
+ */
+const isRefreshJtiRevokedDurable = async (jti) => {
+  if (!jti || typeof jti !== "string") return { revoked: false, reason: null };
+  if (isRefreshJtiRevoked(jti)) {
+    return { revoked: true, reason: getRevokedRefreshJtiReason(jti) || "revoked" };
+  }
+
+  if (isConfiguredDbUnavailable()) {
+    return { revoked: false, reason: null, dbError: new Error("Database temporarily unavailable.") };
+  }
+
+  if (!isDurableJtiStoreActive()) {
+    return { revoked: false, reason: null };
+  }
+
+  try {
+    const existing = await RevokedRefreshToken.findOne({ jti }).select("_id expiresAt reason").lean();
+    if (existing) {
+      const expSec = existing.expiresAt ? Math.floor(new Date(existing.expiresAt).getTime() / 1000) : null;
+      const reason = existing.reason || "revoked";
+      revokeRefreshJti(jti, expSec, reason);
+      return { revoked: true, reason };
+    }
+    return { revoked: false, reason: null };
+  } catch (err) {
+    return { revoked: false, reason: null, dbError: err };
+  }
+};
+
+/**
+ * Atomically claim a single-use refresh JTI for rotation (prevents concurrent & cross-restart replay).
+ */
+const claimRefreshJtiOnce = async (jti, expUnixSec = null, meta = {}) => {
+  const claimReason = meta.reason || "rotated";
+  if (!jti || typeof jti !== "string") {
+    return { claimed: true, revoked: false, reason: null };
+  }
+  if (isRefreshJtiRevoked(jti)) {
+    return { claimed: false, revoked: true, reason: getRevokedRefreshJtiReason(jti) || "revoked" };
+  }
+
+  if (isConfiguredDbUnavailable()) {
+    return { claimed: false, revoked: false, reason: null, dbError: new Error("Database temporarily unavailable.") };
+  }
+
+  if (!isDurableJtiStoreActive()) {
+    revokeRefreshJti(jti, expUnixSec, claimReason);
+    return { claimed: true, revoked: false, reason: claimReason };
+  }
+
+  try {
+    await RevokedRefreshToken.create({
+      jti,
+      userId: meta.userId ? String(meta.userId) : null,
+      isGuest: Boolean(meta.isGuest),
+      reason: claimReason,
+      expiresAt: new Date(resolveRefreshExpiryMs(expUnixSec)),
+    });
+    revokeRefreshJti(jti, expUnixSec, claimReason);
+    return { claimed: true, revoked: false, reason: claimReason };
+  } catch (err) {
+    if (err && (err.code === 11000 || /E11000/i.test(err.message || ""))) {
+      let existingReason = claimReason;
+      try {
+        const existing = await RevokedRefreshToken.findOne({ jti }).select("reason expiresAt").lean();
+        if (existing?.reason) existingReason = existing.reason;
+      } catch (_lookupErr) {}
+      revokeRefreshJti(jti, expUnixSec, existingReason);
+      return { claimed: false, revoked: true, reason: existingReason };
+    }
+    return { claimed: false, revoked: false, reason: null, dbError: err };
+  }
+};
+
+/**
+ * Ensure durable RevokedRefreshToken unique jti & expiresAt TTL indexes exist
+ * before the HTTP server begins accepting requests (fail-closed if creation fails).
+ */
+const ensureRevokedRefreshTokenIndexes = async () => {
+  if (!RevokedRefreshToken) {
+    throw new Error("RevokedRefreshToken model is unavailable during server startup.");
+  }
+  if (!mongooseRef || !mongooseRef.connection || mongooseRef.connection.readyState !== 1) {
+    throw new Error("MongoDB connection is not ready for refresh token index initialization.");
+  }
+  if (!mongooseRef.connection.db) {
+    // Offline unit/HTTP-sim suites mock mongoose.connect without opening a native Mongo driver Db
+    return { verified: false, skippedMockConnection: true };
+  }
+
+  await RevokedRefreshToken.createIndexes();
+
+  const indexes =
+    typeof RevokedRefreshToken.listIndexes === "function"
+      ? await RevokedRefreshToken.listIndexes()
+      : await RevokedRefreshToken.collection.indexes();
+
+  const hasUniqueJti =
+    Array.isArray(indexes) &&
+    indexes.some((idx) => idx?.key?.jti === 1 && idx.unique === true);
+  const hasTtlExpiresAt =
+    Array.isArray(indexes) &&
+    indexes.some((idx) => idx?.key?.expiresAt === 1 && idx.expireAfterSeconds === 0);
+
+  if (!hasUniqueJti || !hasTtlExpiresAt) {
+    throw new Error(
+      `Missing required RevokedRefreshToken indexes (uniqueJti=${hasUniqueJti}, ttlExpiresAt=${hasTtlExpiresAt}).`
+    );
+  }
+
+  return { verified: true, indexCount: indexes.length };
+};
+
 // ── Periodic Cleanup (every 5 minutes) ──────────────────────────────────────
 setInterval(() => {
   const now = Date.now();
@@ -268,6 +501,14 @@ setInterval(() => {
       loginAttempts.delete(key);
     }
   }
+
+  // Clean expired revoked refresh JTIs
+  for (const [jti, entry] of revokedRefreshJtis) {
+    const parsed = resolveRevokedEntry(entry);
+    if (!parsed || now > parsed.expiresAt) {
+      revokedRefreshJtis.delete(jti);
+    }
+  }
 }, 5 * 60 * 1000).unref(); // .unref() prevents this timer from keeping the process alive
 
 module.exports = {
@@ -280,4 +521,10 @@ module.exports = {
   recordFailedLogin,
   isAccountLocked,
   clearLoginAttempts,
+  revokeRefreshJti,
+  isRefreshJtiRevoked,
+  revokeRefreshJtiDurable,
+  isRefreshJtiRevokedDurable,
+  claimRefreshJtiOnce,
+  ensureRevokedRefreshTokenIndexes,
 };

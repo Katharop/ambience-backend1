@@ -35,6 +35,11 @@ const {
   recordFailedLogin,
   isAccountLocked,
   clearLoginAttempts,
+  revokeRefreshJti,
+  isRefreshJtiRevoked,
+  revokeRefreshJtiDurable,
+  isRefreshJtiRevokedDurable,
+  claimRefreshJtiOnce,
 } = require("../sessionStore");
 const { setRefreshCookie, clearAuthCookies } = require("../middleware/auth");
 const { recordAuthFailure } = require("../middleware/threatDetection");
@@ -1114,11 +1119,67 @@ exports.getSession = async (req, res) => {
 // CONTROLLER: logout
 //
 // POST /api/auth/logout
-// JWT is stateless — client removes the token.
-// This endpoint exists for API consistency and future token blacklisting.
+// Revokes active server-side session tokens (bumps tokenVersion & blacklists
+// refresh token JTI) and clears auth cookies so logged-out tokens cannot be replayed.
 // ═══════════════════════════════════════════════════════════════════════════════
 exports.logout = async (req, res) => {
-  // Clear the httpOnly refresh token cookie
+  try {
+    const refreshCookie = req.cookies?.ambience_refresh;
+    const authHeader = req.headers?.authorization;
+    const bearerToken =
+      typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+        ? authHeader.substring(7).trim()
+        : null;
+
+    const revokedUserIds = new Set();
+
+    if (refreshCookie) {
+      const refreshSecret = process.env.JWT_REFRESH_SECRET || process.env.JWT_SECRET;
+      if (refreshSecret) {
+        try {
+          const decodedRefresh = jwt.verify(refreshCookie, refreshSecret, {
+            algorithms: ["HS256"],
+            issuer: "ambience",
+            audience: "ambience-client",
+          });
+          const isGuestCookie = Boolean(decodedRefresh.isGuest || decodedRefresh.role === "guest");
+          if (decodedRefresh.jti) {
+            await revokeRefreshJtiDurable(decodedRefresh.jti, decodedRefresh.exp, {
+              userId: decodedRefresh.id || null,
+              isGuest: isGuestCookie,
+              reason: "logout",
+            });
+          }
+          if (decodedRefresh.id && !isGuestCookie) {
+            revokedUserIds.add(String(decodedRefresh.id));
+          }
+        } catch (_err) {}
+      }
+    }
+
+    if (bearerToken && process.env.JWT_SECRET) {
+      try {
+        const decodedAccess = jwt.verify(bearerToken, process.env.JWT_SECRET, {
+          algorithms: ["HS256"],
+          issuer: "ambience",
+          audience: "ambience-client",
+        });
+        if (decodedAccess.id && !decodedAccess.isGuest && decodedAccess.role !== "guest") {
+          revokedUserIds.add(String(decodedAccess.id));
+        }
+      } catch (_err) {}
+    }
+
+    if (revokedUserIds.size > 0 && typeof User.updateOne === "function") {
+      for (const uid of revokedUserIds) {
+        await User.updateOne({ _id: uid }, { $inc: { tokenVersion: 1 } });
+      }
+    }
+  } catch (err) {
+    console.warn("[AMBIENCE] ⚠️ Logout revocation warning:", err.message);
+  }
+
+  // Always clear the httpOnly refresh token cookie
   clearAuthCookies(res);
   return res.status(200).json({
     success: true,
@@ -1530,6 +1591,13 @@ exports.updateProfile = async (req, res) => {
       });
     }
 
+    if (err.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        error: "That phone number is already associated with another account.",
+      });
+    }
+
     return res.status(500).json({
       success: false,
       error: "Failed to update profile. Please try again.",
@@ -1598,8 +1666,82 @@ exports.refreshToken = async (req, res) => {
     });
   }
 
-  // ── Step 2: Guest refresh (no DB lookup needed) ─────────────────────────
+  // ── Step 1b: Reject rotated / logged-out refresh token JTIs (durable + RAM) ─
+  if (decoded.jti) {
+    const jtiCheck = await isRefreshJtiRevokedDurable(decoded.jti);
+    if (jtiCheck.dbError) {
+      console.error("[Auth] Database error checking refresh JTI revocation:", jtiCheck.dbError.message);
+      return res.status(503).json({
+        success: false,
+        error: "Service temporarily unavailable. Please try again in a moment.",
+        code: "REFRESH_DB_UNAVAILABLE",
+      });
+    }
+    if (jtiCheck.revoked) {
+      // Preserve cookie jar if this JTI was merely superseded by a concurrent rotation,
+      // while strictly clearing cookies on explicit logout / password-change / general revocation.
+      const isStaleRotation = jtiCheck.reason === "rotated";
+      if (!isStaleRotation) {
+        clearAuthCookies(res);
+      }
+      return res.status(401).json({
+        success: false,
+        error: "Session has been revoked. Please sign in again.",
+        code: "REFRESH_TOKEN_REVOKED",
+        ...(isStaleRotation ? { staleRotation: true } : {}),
+      });
+    }
+  }
+
+  // ── Step 2: Guest refresh (with durable single-use JTI claim when jti present) ─
   if (decoded.isGuest || decoded.role === "guest") {
+    if (decoded.jti) {
+      const guestClaim = await claimRefreshJtiOnce(decoded.jti, decoded.exp, {
+        userId: decoded.id || null,
+        isGuest: true,
+        reason: "rotated",
+      });
+      if (guestClaim.dbError) {
+        return res.status(503).json({
+          success: false,
+          error: "Service temporarily unavailable. Please try again in a moment.",
+          code: "REFRESH_DB_UNAVAILABLE",
+        });
+      }
+      if (!guestClaim.claimed) {
+        const isStaleRotation = guestClaim.reason === "rotated";
+        if (!isStaleRotation) {
+          clearAuthCookies(res);
+        }
+        return res.status(401).json({
+          success: false,
+          error: "Session has been revoked. Please sign in again.",
+          code: "REFRESH_TOKEN_REVOKED",
+          ...(isStaleRotation ? { staleRotation: true } : {}),
+        });
+      }
+
+      const rotatedGuestRefresh = jwt.sign(
+        {
+          id: decoded.id,
+          email: decoded.email,
+          role: "guest",
+          isGuest: true,
+          type: "refresh",
+        },
+        secret,
+        {
+          jwtid: crypto.randomUUID(),
+          expiresIn: "30d",
+          algorithm: "HS256",
+          issuer: "ambience",
+          audience: "ambience-client",
+          subject: decoded.id,
+        }
+      );
+      setRefreshCookie(res, rotatedGuestRefresh);
+    }
+
     const newAccessToken = jwt.sign(
       {
         id: decoded.id,
@@ -1688,7 +1830,34 @@ exports.refreshToken = async (req, res) => {
     }
   }
 
-  // Issue new access token + rotated refresh token
+  // Atomically claim & revoke prior refresh JTI BEFORE issuing new rotated tokens
+  if (decoded.jti) {
+    const claim = await claimRefreshJtiOnce(decoded.jti, decoded.exp, {
+      userId: user._id ? user._id.toString() : decoded.id,
+      isGuest: false,
+      reason: "rotated",
+    });
+    if (claim.dbError) {
+      console.error("[Auth] Database error claiming rotated refresh JTI:", claim.dbError.message);
+      return res.status(503).json({
+        success: false,
+        error: "Service temporarily unavailable. Please try again in a moment.",
+        code: "REFRESH_DB_UNAVAILABLE",
+      });
+    }
+    if (!claim.claimed) {
+      const isStaleRotation = claim.reason === "rotated";
+      if (!isStaleRotation) {
+        clearAuthCookies(res);
+      }
+      return res.status(401).json({
+        success: false,
+        error: "Session has been revoked. Please sign in again.",
+        code: "REFRESH_TOKEN_REVOKED",
+        ...(isStaleRotation ? { staleRotation: true } : {}),
+      });
+    }
+  }
   const newAccessToken = generateAccessToken(user._id, user.email, user.role, user.tokenVersion);
   const newRefreshToken = generateRefreshToken(user._id, user.email, user.role, user.tokenVersion);
   setRefreshCookie(res, newRefreshToken);

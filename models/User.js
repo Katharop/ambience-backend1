@@ -68,6 +68,33 @@ const addressSchema = new mongoose.Schema(
   { _id: true }
 );
 
+// ── Persisted Shopping Cart Item Subdocument Schema ─────────────────────────
+const cartItemSchema = new mongoose.Schema(
+  {
+    productId: { type: String, trim: true, maxlength: 100, default: "" },
+    id:        { type: String, trim: true, maxlength: 100, default: "" },
+    _id:       { type: String, trim: true, maxlength: 100, default: "" },
+    cartKey:   { type: String, trim: true, maxlength: 300, required: true },
+    name:      { type: String, trim: true, maxlength: 240, default: "" },
+    brand:     { type: String, trim: true, maxlength: 120, default: "" },
+    category:  { type: String, trim: true, maxlength: 120, default: "" },
+    priceINR:  { type: mongoose.Schema.Types.Mixed, default: 0 },
+    price:     { type: mongoose.Schema.Types.Mixed, default: 0 },
+    imageUrl:  { type: String, trim: true, maxlength: 1000, default: "" },
+    accent:    { type: String, trim: true, maxlength: 40, default: "" },
+    tag:       { type: String, trim: true, maxlength: 60, default: "" },
+    qty:       { type: Number, min: 1, max: 100, default: 1 },
+    selectedColor:         { type: String, trim: true, maxlength: 120, default: "" },
+    selectedStorage:       { type: String, trim: true, maxlength: 120, default: "" },
+    selectedSize:          { type: String, trim: true, maxlength: 120, default: "" },
+    selectedStyle:         { type: String, trim: true, maxlength: 120, default: "" },
+    selectedConfiguration: { type: String, trim: true, maxlength: 120, default: "" },
+    selectedVariantColor:  { type: String, trim: true, maxlength: 120, default: "" },
+    selectedVariantSize:   { type: String, trim: true, maxlength: 120, default: "" },
+  },
+  { _id: false }
+);
+
 // ── User Schema ─────────────────────────────────────────────────────────────
 const userSchema = new mongoose.Schema(
   {
@@ -135,6 +162,11 @@ const userSchema = new mongoose.Schema(
 
     savedAddresses: {
       type: [addressSchema],
+      default: [],
+    },
+
+    cart: {
+      type: [cartItemSchema],
       default: [],
     },
 
